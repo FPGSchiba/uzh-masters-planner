@@ -13,6 +13,7 @@ Zero-dependency Multi-Threaded HTTP server:
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 import json
 import os
+import ssl
 import subprocess
 import sys
 import threading
@@ -28,6 +29,22 @@ GRADES_FILE = "grades.json"
 GRADES_URL = "https://api.fvoec.ch/v1/grade-stats"
 GRADES_MAX_AGE = 24 * 3600  # refetch at most once a day
 GRADES_LOCK = threading.Lock()
+# python.org builds on macOS ship without CA certificates; fall back to these.
+SYSTEM_CA_BUNDLES = ("/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt")
+
+
+def make_ssl_context() -> ssl.SSLContext:
+    """A verifying SSL context that also works when Python has no CA store of its own."""
+    ctx = ssl.create_default_context()
+    if ctx.cert_store_stats().get("x509_ca", 0) == 0:
+        for bundle in SYSTEM_CA_BUNDLES:
+            if os.path.exists(bundle):
+                ctx.load_verify_locations(cafile=bundle)
+                break
+    return ctx
+
+
+SSL_CONTEXT = make_ssl_context()
 
 DEFAULT_STATE = {
     "selectedMajor": "CG51087486",  # Artificial Intelligence
@@ -110,7 +127,7 @@ def load_grades(force: bool = False) -> dict:
                 return cached
         try:
             req = urllib.request.Request(GRADES_URL, headers={"Accept": "application/json", "User-Agent": "uzh-masters-planner"})
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with urllib.request.urlopen(req, timeout=20, context=SSL_CONTEXT) as resp:
                 raw = json.loads(resp.read().decode("utf-8"))
             index = build_grade_index(raw)
             with open(GRADES_FILE, "w", encoding="utf-8") as f:
