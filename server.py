@@ -19,6 +19,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from urllib.parse import urlsplit
 
 PORT = 8000
 STATE_FILE = "kanban_state.json"
@@ -134,8 +135,9 @@ class PlannerHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         global IS_CRAWLING
+        route = urlsplit(self.path).path
 
-        if self.path == "/api/state":
+        if route == "/api/state":
             if not os.path.exists(STATE_FILE):
                 with open(STATE_FILE, "w", encoding="utf-8") as f:
                     json.dump(DEFAULT_STATE, f, indent=2)
@@ -150,8 +152,8 @@ class PlannerHandler(SimpleHTTPRequestHandler):
             self.wfile.write(content.encode("utf-8"))
             return
 
-        elif urllib.parse.urlparse(self.path).path == "/api/grades":
-            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        elif route == "/api/grades":
+            query = urllib.parse.parse_qs(urlsplit(self.path).query)
             try:
                 data = load_grades(force="refresh" in query)
                 body = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -165,7 +167,7 @@ class PlannerHandler(SimpleHTTPRequestHandler):
             self.wfile.write(body)
             return
 
-        elif self.path == "/api/refresh_catalogue":
+        elif route == "/api/refresh_catalogue":
             if not CRAWLER_LOCK.acquire(blocking=False):
                 self.send_response(429)
                 self.send_header("Content-Type", "application/json")
@@ -276,7 +278,7 @@ class PlannerHandler(SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_POST(self):
-        if self.path == "/api/save_state":
+        if urlsplit(self.path).path == "/api/save_state":
             content_length = int(self.headers.get("Content-Length", 0))
             post_data = self.rfile.read(content_length)
 
