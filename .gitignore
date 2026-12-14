@@ -6,6 +6,7 @@ __marimo__/
 .streamlit/secrets.toml
 catalogue.json
 kanban_state.json
+grades.json
 
 # JetBrains IDEs
 .idea/
