@@ -5,6 +5,7 @@ Zero-dependency Multi-Threaded HTTP server:
 - Serves index.html and catalogue.json concurrently
 - Reads and updates kanban_state.json via /api/state
 - Triggers fetch_full_catalogue.py with real-time SSE progress streaming via /api/refresh_catalogue
+- Serves FVOEC grade statistics (cached proxy of api.fvoec.ch) via /api/grades
 - Multi-threaded: background crawler never blocks page requests or reloads
 - Automatically cleans up lingering socket occupants on startup
 """
@@ -16,10 +17,16 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+import urllib.request
 
 PORT = 8000
 STATE_FILE = "kanban_state.json"
 CATALOGUE_FILE = "catalogue.json"
+GRADES_FILE = "grades.json"
+GRADES_URL = "https://api.fvoec.ch/v1/grade-stats"
+GRADES_MAX_AGE = 24 * 3600  # refetch at most once a day
+GRADES_LOCK = threading.Lock()
 
 DEFAULT_STATE = {
     "selectedMajor": "CG51087486",  # Artificial Intelligence
@@ -34,6 +41,85 @@ DEFAULT_STATE = {
 # Global crawler execution lock to prevent overlapping runs
 CRAWLER_LOCK = threading.Lock()
 IS_CRAWLING = False
+
+
+def _semester_sort_key(sem: str):
+    """'FS22' -> (22, 0), 'HS22' -> (22, 1): spring comes before autumn in a year."""
+    try:
+        return (int(sem[2:]), 1 if sem[:2] == "HS" else 0)
+    except ValueError:
+        return (0, 0)
+
+
+def build_grade_index(raw: dict) -> dict:
+    """Turns the FVOEC {semester: [course, ...]} payload into {courseCode: {...}}."""
+    courses = {}
+    for sem, rows in raw.items():
+        if not isinstance(rows, list):
+            continue
+        for r in rows:
+            code = (r.get("courseCode") or "").strip()
+            if not code:
+                continue
+            entry = courses.setdefault(code, {"code": code, "name": r.get("courseName", ""), "history": []})
+            passed_n = r.get("passedCount") or 0
+            failed_n = r.get("failedCount") or 0
+            # Average over people who actually sat the exam. FVOEC's totalAvg also
+            # counts no-shows as grade 1, which drags the number down.
+            # Pass/fail-only courses have no averages (null): keep avg as None, never 0.
+            passed_avg = r.get("passedAvg")
+            failed_avg = r.get("failedAvg")
+            has_grades = (passed_n == 0 or passed_avg is not None) and (failed_n == 0 or failed_avg is not None)
+            if passed_n + failed_n > 0 and has_grades:
+                avg = ((passed_avg or 0) * passed_n + (failed_avg or 0) * failed_n) / (passed_n + failed_n)
+            else:
+                avg = None
+            entry["history"].append({
+                "semester": r.get("semester") or sem,
+                "avg": avg,
+                "total_avg_incl_no_show": r.get("totalAvg"),
+                "passed_avg": r.get("passedAvg"),
+                "pass_rate": r.get("passRateParticipants"),
+                "participants": r.get("participantsCount"),
+                "passed": r.get("passedCount"),
+                "failed": r.get("failedCount"),
+                "no_show": r.get("noShowCount"),
+            })
+    for entry in courses.values():
+        entry["history"].sort(key=lambda h: _semester_sort_key(h["semester"]))
+        entry["latest"] = entry["history"][-1]
+    semesters = sorted(raw.keys(), key=_semester_sort_key)
+    return {
+        "source": "https://fvoec.ch/studies/grade-statistics/",
+        "fetched_at": int(time.time()),
+        "semesters": semesters,
+        "courses": courses,
+    }
+
+
+def load_grades(force: bool = False) -> dict:
+    """Returns the cached grade index, refetching from FVOEC when stale or forced.
+    Falls back to the stale cache if the fetch fails."""
+    with GRADES_LOCK:
+        cached = None
+        if os.path.exists(GRADES_FILE):
+            with open(GRADES_FILE, "r", encoding="utf-8") as f:
+                cached = json.load(f)
+            if not force and time.time() - cached.get("fetched_at", 0) < GRADES_MAX_AGE:
+                return cached
+        try:
+            req = urllib.request.Request(GRADES_URL, headers={"Accept": "application/json", "User-Agent": "uzh-masters-planner"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+            index = build_grade_index(raw)
+            with open(GRADES_FILE, "w", encoding="utf-8") as f:
+                json.dump(index, f, ensure_ascii=False)
+            return index
+        except Exception as e:
+            if cached is not None:
+                cached["stale"] = True
+                return cached
+            raise RuntimeError(f"Could not fetch grade statistics: {e}")
 
 
 class ReusableThreadingServer(ThreadingHTTPServer):
@@ -62,6 +148,21 @@ class PlannerHandler(SimpleHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache, must-revalidate")
             self.end_headers()
             self.wfile.write(content.encode("utf-8"))
+            return
+
+        elif urllib.parse.urlparse(self.path).path == "/api/grades":
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            try:
+                data = load_grades(force="refresh" in query)
+                body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+            except Exception as e:
+                body = json.dumps({"error": str(e)}).encode("utf-8")
+                self.send_response(502)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, must-revalidate")
+            self.end_headers()
+            self.wfile.write(body)
             return
 
         elif self.path == "/api/refresh_catalogue":

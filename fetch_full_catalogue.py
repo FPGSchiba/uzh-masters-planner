@@ -10,6 +10,7 @@ fetch_full_catalogue.py - Best-of Merged Crawler
 - Correctly classifies Wahlpflicht (checked before Pflicht)
 - Cross-registers Core Electives into Wahlbereich INF and Wahlbereich WWF
 - Makes modules from other Informatics majors available as electives
+- Stores each module's course code (SmShort) for grade-statistics matching
 - Saves output into catalogue.json
 """
 
@@ -218,6 +219,7 @@ def fetch_module_full_schedule(sm_id: str, candidate_sessions: list):
     best_events_raw = []
     best_offer_pattern = ""
     best_sched_desc = ""
+    best_sm_short = ""
     chosen_peryr = ""
     chosen_perid = ""
 
@@ -228,6 +230,9 @@ def fetch_module_full_schedule(sm_id: str, candidate_sessions: list):
             events = parse_results(res.get("Events"))
             op = (res.get("OfferpatternText") or "").strip()
             ad = (res.get("AppointmentsDescription") or "").strip()
+            sm_short = (res.get("SmShort") or "").strip()
+            if sm_short and not best_sm_short:
+                best_sm_short = sm_short
             if op and not best_offer_pattern:
                 best_offer_pattern = op
             if ad and len(ad) > len(best_sched_desc):
@@ -311,6 +316,7 @@ def fetch_module_full_schedule(sm_id: str, candidate_sessions: list):
         "schedule_text": summary_text,
         "time_slots": active_slots,
         "offer_pattern": best_offer_pattern,
+        "sm_short": best_sm_short,
         "events": parsed_events
     }
 
@@ -622,6 +628,7 @@ def main():
         mod["time_slots"] = det["time_slots"]
         mod["events"] = det.get("events", [])
         mod["offer_pattern"] = det["offer_pattern"]
+        mod["sm_short"] = det.get("sm_short", "")
 
         if mod["time_slots"]:
             scheduled_count += 1

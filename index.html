@@ -395,6 +395,100 @@
     let catalogueCatFilter = "all";
     let catalogueCampusFilter = "all";
     let catalogueStarredOnly = false;
+    let catalogueSort = "default";
+    // FVOEC grade statistics, keyed by UZH course code (SmShort). Loaded from /api/grades.
+    let gradeStats = null;
+
+    function getGradeInfo(mod) {
+      if (!gradeStats || !gradeStats.courses || !mod.sm_short) return null;
+      return gradeStats.courses[mod.sm_short] || null;
+    }
+
+    // Newest year in the FVOEC data (e.g. 24 for HS24). Values from an older year get flagged.
+    function newestGradeYear() {
+      if (!gradeStats || !Array.isArray(gradeStats.semesters) || gradeStats.semesters.length === 0) return null;
+      return Math.max(...gradeStats.semesters.map(sem => parseInt(sem.slice(2), 10)).filter(n => !isNaN(n)));
+    }
+
+    // Grade-statistics row shown on every card: Ø grade + pass rate, flagged when old or missing.
+    function gradeRowHtml(mod) {
+      if (!gradeStats) return '';  // still loading or unavailable: show nothing rather than a false "no data"
+      const info = getGradeInfo(mod);
+      const latest = info && info.latest && (info.latest.avg != null || info.latest.pass_rate != null) ? info.latest : null;
+
+      if (!latest) {
+        return `
+          <div class="grade-row mt-1.5 pt-1.5 border-t border-slate-100 text-[10px] text-slate-400 italic flex items-center gap-1" title="FVOEC has no grade statistics for this module (only WWF courses are covered).">
+            <span>📊</span><span>No grade statistics</span>
+          </div>`;
+      }
+
+      const refYear = newestGradeYear();
+      const dataYear = parseInt(latest.semester.slice(2), 10);
+      const isOld = refYear != null && dataYear < refYear;
+
+      let gradeColor = 'text-slate-800';
+      if (latest.avg == null) gradeColor = 'text-slate-500';
+      else if (latest.avg >= 5) gradeColor = 'text-emerald-700';
+      else if (latest.avg < 4.5) gradeColor = 'text-red-600';
+      const rateText = latest.pass_rate != null ? Math.round(latest.pass_rate * 100) + '%' : '–';
+
+      const lines = info.history.slice().reverse().map(h => {
+        const a = h.avg != null ? h.avg.toFixed(2) : '–';
+        const r = h.pass_rate != null ? Math.round(h.pass_rate * 100) + '%' : '–';
+        return `${h.semester}: Ø ${a} · ${r} passed · ${h.participants ?? '–'} took exam · ${h.no_show ?? 0} no-show`;
+      });
+      const oldNote = isOld ? `\nNo values from 20${refYear}: showing the latest available (${latest.semester}).` : '';
+      const tip = `Grade statistics: ${info.name}${oldNote}\n${lines.join('\n')}\n\nØ = average of those who took the exam.\nSource: FVOEC (fvoec.ch/studies/grade-statistics)`;
+
+      const semChip = isOld
+        ? `<span class="ml-auto px-1 rounded border border-amber-300 bg-amber-50 text-amber-800 font-semibold">⚠ ${latest.semester} · older</span>`
+        : `<span class="ml-auto px-1 rounded border border-slate-200 bg-slate-50 text-slate-500">${latest.semester}</span>`;
+
+      return `
+        <div class="grade-row ${isOld ? 'grade-old' : ''} mt-1.5 pt-1.5 border-t border-slate-100 flex items-center gap-2 text-[10px] font-mono" title="${tip.replace(/"/g, '&quot;')}">
+          ${latest.avg != null
+            ? `<span class="text-slate-500">Ø grade <strong class="text-[11px] ${gradeColor}">${latest.avg.toFixed(2)}</strong></span>`
+            : `<span class="text-slate-500 italic" title="Graded pass/fail only: no average grade">Pass/fail</span>`}
+          <span class="text-slate-500">Pass <strong class="text-[11px] text-slate-800">${rateText}</strong></span>
+          ${semChip}
+        </div>`;
+    }
+
+    function compareModulesForSort(a, b) {
+      if (catalogueSort === 'name') return a.name.localeCompare(b.name);
+      const gradeSorts = {
+        avg: ['avg', 'desc'], avg_asc: ['avg', 'asc'],
+        pass: ['pass_rate', 'desc'], pass_asc: ['pass_rate', 'asc'],
+      };
+      if (gradeSorts[catalogueSort]) {
+        const [key, dir] = gradeSorts[catalogueSort];
+        const ga = getGradeInfo(a), gb = getGradeInfo(b);
+        const va = ga && ga.latest && ga.latest[key] != null ? ga.latest[key] : null;
+        const vb = gb && gb.latest && gb.latest[key] != null ? gb.latest[key] : null;
+        // Modules without grade data always go last, in both directions.
+        if (va === null && vb === null) return a.name.localeCompare(b.name);
+        if (va === null) return 1;
+        if (vb === null) return -1;
+        if (va !== vb) return dir === 'desc' ? vb - va : va - vb;
+        return a.name.localeCompare(b.name);
+      }
+      return 0;
+    }
+
+    async function loadGradeStats() {
+      try {
+        const res = await fetch('/api/grades?t=' + Date.now());
+        if (!res.ok) return;
+        gradeStats = await res.json();
+        if (catalogue && Array.isArray(catalogue.modules) && catalogue.modules.length > 0) renderCards();
+        if (catalogue && catalogue.modules && catalogue.modules.length > 0 && !catalogue.modules.some(m => 'sm_short' in m)) {
+          showToast('Grade statistics need course codes: click "Load Data" once to refresh the catalogue.', 'info');
+        }
+      } catch (e) {
+        console.warn('Could not load grade statistics', e);
+      }
+    }
     let isCatalogueCollapsed = false;
     let currentlyDraggedModId = null;
     let activeCalendarSem = 1;
@@ -534,6 +628,7 @@
         buildBoardDOM();
         renderCards();
         renderAudit();
+        loadGradeStats();
       } catch (err) {
         console.error('Initialization error:', err);
       }
@@ -650,6 +745,17 @@
             </div>
           </div>
 
+            <!-- Row 3: Sort (grade statistics from FVOEC) -->
+            <select id="catalogueSortSelect" title="Grade data: FVOEC grade statistics (WWF courses only)" class="w-full bg-white border border-slate-200 text-[11px] rounded-md px-1.5 py-1 focus:outline-none text-slate-600 font-medium">
+              <option value="default" ${catalogueSort === 'default' ? 'selected' : ''}>Sort: Default</option>
+              <option value="avg" ${catalogueSort === 'avg' ? 'selected' : ''}>Sort: Best Ø grade</option>
+              <option value="avg_asc" ${catalogueSort === 'avg_asc' ? 'selected' : ''}>Sort: Lowest Ø grade</option>
+              <option value="pass" ${catalogueSort === 'pass' ? 'selected' : ''}>Sort: Highest pass rate</option>
+              <option value="pass_asc" ${catalogueSort === 'pass_asc' ? 'selected' : ''}>Sort: Lowest pass rate</option>
+              <option value="name" ${catalogueSort === 'name' ? 'selected' : ''}>Sort: Name A–Z</option>
+            </select>
+          </div>
+
           <div id="col-pool" class="kanban-col flex-1 space-y-2.5 overflow-y-auto max-h-[calc(100vh-270px)] min-h-[480px] pr-1" data-col="pool"></div>
         `;
         board.appendChild(poolCol);
@@ -671,6 +777,11 @@
 
         poolCol.querySelector('#catalogueCampusFilter').addEventListener('change', (e) => {
           catalogueCampusFilter = e.target.value;
+          renderCards();
+        });
+
+        poolCol.querySelector('#catalogueSortSelect').addEventListener('change', (e) => {
+          catalogueSort = e.target.value;
           renderCards();
         });
 
@@ -964,6 +1075,7 @@
       document.querySelectorAll('.kanban-col').forEach(c => c.innerHTML = '');
 
       const allAvailableModules = [...catalogue.modules, ...state.customModules];
+      if (catalogueSort !== 'default') allAvailableModules.sort(compareModulesForSort);
       const { clashes, totalClashCount } = detectTimetableClashes();
 
       const globalBanner = document.getElementById('clashWarningBanner');
@@ -1000,7 +1112,7 @@
 
           if (catalogueSearchQuery) {
             const matchesName = mod.name.toLowerCase().includes(catalogueSearchQuery);
-            const matchesId = (mod.sm_id || '').toLowerCase().includes(catalogueSearchQuery);
+            const matchesId = (mod.sm_id || '').toLowerCase().includes(catalogueSearchQuery) || (mod.sm_short || '').toLowerCase().includes(catalogueSearchQuery);
             const matchesSchedule = (mod.schedule_text || '').toLowerCase().includes(catalogueSearchQuery);
             const matchesCampus = (mod.campus || '').toLowerCase().includes(catalogueSearchQuery);
             const matchesRooms = (mod.rooms || []).some(r => r.toLowerCase().includes(catalogueSearchQuery));
@@ -1147,6 +1259,9 @@
               ${roomSnippet}
             </div>
           ` : ''}
+
+          <!-- Grade statistics (FVOEC) -->
+          ${gradeRowHtml(mod)}
 
           <!-- Time Slots -->
           ${timeSlotsHtml}
